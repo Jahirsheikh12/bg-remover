@@ -1,0 +1,6 @@
+fastapi==0.116.1
+uvicorn[standard]==0.35.0
+httpx==0.28.1
+rembg==2.0.67
+pillow==11.3.0
+sentry-sdk[fastapi]==2.35.0

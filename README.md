@@ -1,36 +1,64 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# ClearCut (Web-Only Background Remover)
 
-## Getting Started
+ClearCut is a web-first background removal application built with Next.js + Convex.
+This release intentionally removes API productization and focuses on authenticated web workflows.
 
-First, run the development server:
+## Stack
 
+- Frontend: Next.js 16 (App Router) on Vercel
+- Backend: Convex (auth, jobs, billing state, contact leads, webhooks)
+- Auth: Better Auth + Convex component (email/password)
+- Processing: Python FastAPI worker (`rembg + U2Net`) on Render
+- Binary storage: Cloudflare R2
+- Billing: Dodo Payments (Pro self-serve, Enterprise via contact form)
+
+## Core Flows
+
+1. User signs in via `/login`.
+2. Client requests signed upload URL from `processing.getUploadUrl`.
+3. Client uploads original image to R2.
+4. Client creates job via `processing.createJob` (quota reservation enforced).
+5. Worker processes image and reports result to Convex `/worker/job-result` with HMAC signature.
+6. Client polls `processing.getJob` and fetches signed result via `processing.getDownloadUrl`.
+7. Retention cron purges binaries after 1 hour.
+
+## Setup
+
+1. Install dependencies:
 ```bash
-npm run dev
-# or
-yarn dev
-# or
-pnpm dev
-# or
-bun dev
+npm install
 ```
 
-Open [http://localhost:3000](http://localhost:3000) with your browser to see the result.
+2. Copy env template:
+```bash
+cp .env.example .env.local
+```
 
-You can start editing the page by modifying `app/page.tsx`. The page auto-updates as you edit the file.
+3. Configure Convex deployment:
+```bash
+npx convex dev
+```
 
-This project uses [`next/font`](https://nextjs.org/docs/app/building-your-application/optimizing/fonts) to automatically optimize and load [Geist](https://vercel.com/font), a new font family for Vercel.
+4. Run web app:
+```bash
+npm run dev
+```
 
-## Learn More
+5. Run worker locally (separate shell):
+```bash
+cd services/processor
+python -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+uvicorn main:app --reload --port 10000
+```
 
-To learn more about Next.js, take a look at the following resources:
+## CI
 
-- [Next.js Documentation](https://nextjs.org/docs) - learn about Next.js features and API.
-- [Learn Next.js](https://nextjs.org/learn) - an interactive Next.js tutorial.
+GitHub Actions workflow at `.github/workflows/ci.yml` runs:
 
-You can check out [the Next.js GitHub repository](https://github.com/vercel/next.js) - your feedback and contributions are welcome!
+- web lint with `--max-warnings=0`
+- web build
+- worker unit tests
+- Playwright tests when `tests/e2e/**/*.spec.ts` exists
 
-## Deploy on Vercel
-
-The easiest way to deploy your Next.js app is to use the [Vercel Platform](https://vercel.com/new?utm_medium=default-template&filter=next.js&utm_source=create-next-app&utm_campaign=create-next-app-readme) from the creators of Next.js.
-
-Check out our [Next.js deployment documentation](https://nextjs.org/docs/app/building-your-application/deploying) for more details.

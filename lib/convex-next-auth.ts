@@ -1,0 +1,16 @@
+import { convexBetterAuthNextJs } from "@convex-dev/better-auth/nextjs";
+
+const convexUrl =
+  process.env.NEXT_PUBLIC_CONVEX_URL ?? "https://missing-convex-url.invalid";
+const convexSiteUrl =
+  process.env.CONVEX_SITE_URL ?? "https://missing-convex-site.invalid";
+
+export const betterAuthNext = convexBetterAuthNextJs({
+  convexUrl,
+  convexSiteUrl,
+  jwtCache: {
+    enabled: true,
+    isAuthError: () => true,
+  },
+});
+
