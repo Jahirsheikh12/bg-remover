@@ -123,4 +123,24 @@ export default defineSchema({
     windowStart: v.number(),
     count: v.number(),
   }).index("byKeyWindow", ["key", "windowStart"]),
+
+  system_checks: defineTable({
+    checkId: v.string(),
+    kind: v.union(v.literal("inngest_worker_pipeline")),
+    status: v.union(
+      v.literal("queued"),
+      v.literal("running"),
+      v.literal("passed"),
+      v.literal("failed")
+    ),
+    requestId: v.string(),
+    eventId: v.optional(v.string()),
+    details: v.optional(v.string()),
+    error: v.optional(v.string()),
+    createdAt: v.number(),
+    updatedAt: v.number(),
+    finishedAt: v.optional(v.number()),
+  })
+    .index("byCheckId", ["checkId"])
+    .index("byCreatedAt", ["createdAt"]),
 });

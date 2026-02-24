@@ -21,6 +21,7 @@ const query = queryGeneric;
 
 const JOB_RETENTION_MS = 60 * 60 * 1000;
 const SIGNED_URL_TTL_SECONDS = 5 * 60;
+const SYSTEM_CHECK_RETENTION_MS = 24 * 60 * 60 * 1000;
 
 function requireEnv(name: string): string {
   const value = process.env[name];
@@ -44,6 +45,11 @@ async function requireAuthUser(ctx: AuthCtx) {
 
 function planLimit(plan: Plan): number {
   return PLAN_LIMITS[plan].imagesPerMonth;
+}
+
+function inngestIngestUrl(eventKey: string): string {
+  const base = (process.env.INNGEST_EVENT_URL ?? "https://inn.gs/e").replace(/\/$/, "");
+  return `${base}/${eventKey}`;
 }
 
 export const createUploadTicket = mutation({
@@ -70,6 +76,182 @@ export const touchJobRateLimit = mutation({
   },
   handler: async (ctx, args) => {
     await enforceRateLimit(ctx, `${args.bucket}:${args.userId}`, 10, 60);
+  },
+});
+
+export const health = query({
+  args: {},
+  handler: async () => {
+    return {
+      ok: true,
+      service: "processing",
+      timestamp: Date.now(),
+    };
+  },
+});
+
+export const createSystemCheck = mutation({
+  args: {
+    checkId: v.string(),
+    requestId: v.string(),
+  },
+  handler: async (ctx, args) => {
+    const now = Date.now();
+    const existing = await ctx.db
+      .query("system_checks")
+      // @ts-expect-error Generic builder does not infer index range helpers.
+      .withIndex("byCheckId", (q) => q.eq("checkId", args.checkId))
+      .unique();
+
+    if (existing) {
+      await ctx.db.patch(existing._id, {
+        status: "queued",
+        requestId: args.requestId,
+        updatedAt: now,
+        error: undefined,
+        details: undefined,
+        finishedAt: undefined,
+      });
+      return { checkId: existing.checkId };
+    }
+
+    await ctx.db.insert("system_checks", {
+      checkId: args.checkId,
+      kind: "inngest_worker_pipeline",
+      status: "queued",
+      requestId: args.requestId,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    return { checkId: args.checkId };
+  },
+});
+
+export const setSystemCheckEventId = mutation({
+  args: {
+    checkId: v.string(),
+    eventId: v.string(),
+  },
+  handler: async (ctx, args) => {
+    const existing = await ctx.db
+      .query("system_checks")
+      // @ts-expect-error Generic builder does not infer index range helpers.
+      .withIndex("byCheckId", (q) => q.eq("checkId", args.checkId))
+      .unique();
+    if (!existing) return;
+
+    await ctx.db.patch(existing._id, {
+      eventId: args.eventId,
+      updatedAt: Date.now(),
+    });
+  },
+});
+
+export const markSystemCheckRunning = mutation({
+  args: {
+    checkId: v.string(),
+    requestId: v.string(),
+  },
+  handler: async (ctx, args) => {
+    const existing = await ctx.db
+      .query("system_checks")
+      // @ts-expect-error Generic builder does not infer index range helpers.
+      .withIndex("byCheckId", (q) => q.eq("checkId", args.checkId))
+      .unique();
+    if (!existing) {
+      throw new Error("System check not found");
+    }
+    if (existing.status === "passed" || existing.status === "failed") {
+      return;
+    }
+
+    await ctx.db.patch(existing._id, {
+      status: "running",
+      requestId: args.requestId,
+      updatedAt: Date.now(),
+    });
+  },
+});
+
+export const markSystemCheckPassed = mutation({
+  args: {
+    checkId: v.string(),
+    requestId: v.string(),
+    details: v.optional(v.string()),
+  },
+  handler: async (ctx, args) => {
+    const existing = await ctx.db
+      .query("system_checks")
+      // @ts-expect-error Generic builder does not infer index range helpers.
+      .withIndex("byCheckId", (q) => q.eq("checkId", args.checkId))
+      .unique();
+    if (!existing) {
+      throw new Error("System check not found");
+    }
+
+    const now = Date.now();
+    await ctx.db.patch(existing._id, {
+      status: "passed",
+      requestId: args.requestId,
+      details: args.details,
+      error: undefined,
+      updatedAt: now,
+      finishedAt: now,
+    });
+  },
+});
+
+export const markSystemCheckFailed = mutation({
+  args: {
+    checkId: v.string(),
+    requestId: v.string(),
+    error: v.string(),
+  },
+  handler: async (ctx, args) => {
+    const existing = await ctx.db
+      .query("system_checks")
+      // @ts-expect-error Generic builder does not infer index range helpers.
+      .withIndex("byCheckId", (q) => q.eq("checkId", args.checkId))
+      .unique();
+    if (!existing) {
+      throw new Error("System check not found");
+    }
+
+    const now = Date.now();
+    await ctx.db.patch(existing._id, {
+      status: "failed",
+      requestId: args.requestId,
+      error: args.error,
+      updatedAt: now,
+      finishedAt: now,
+    });
+  },
+});
+
+export const getSystemCheck = query({
+  args: {
+    checkId: v.string(),
+  },
+  handler: async (ctx, args) => {
+    const existing = await ctx.db
+      .query("system_checks")
+      // @ts-expect-error Generic builder does not infer index range helpers.
+      .withIndex("byCheckId", (q) => q.eq("checkId", args.checkId))
+      .unique();
+    if (!existing) return null;
+
+    return {
+      checkId: existing.checkId,
+      status: existing.status,
+      requestId: existing.requestId,
+      eventId: existing.eventId,
+      details: existing.details,
+      error: existing.error,
+      createdAt: existing.createdAt,
+      updatedAt: existing.updatedAt,
+      finishedAt: existing.finishedAt,
+    };
   },
 });
 
@@ -189,9 +371,41 @@ export const markDispatched = mutation({
     workerJobId: v.optional(v.string()),
   },
   handler: async (ctx, args) => {
+    const job = await ctx.db.get(args.jobId);
+    if (!job) return;
+    if (
+      job.status === "dispatched" ||
+      job.status === "processing" ||
+      job.status === "succeeded" ||
+      job.status === "failed" ||
+      job.status === "expired"
+    ) {
+      return;
+    }
+
     await ctx.db.patch(args.jobId, {
       status: "dispatched",
       workerJobId: args.workerJobId,
+      error: undefined,
+      updatedAt: Date.now(),
+    });
+  },
+});
+
+export const markDispatchAttemptFailed = mutation({
+  args: {
+    jobId: v.id("processing_jobs"),
+    error: v.string(),
+  },
+  handler: async (ctx, args) => {
+    const job = await ctx.db.get(args.jobId);
+    if (!job) return;
+    if (job.status === "succeeded" || job.status === "failed" || job.status === "expired") {
+      return;
+    }
+
+    await ctx.db.patch(job._id, {
+      error: args.error,
       updatedAt: Date.now(),
     });
   },
@@ -230,6 +444,9 @@ export const failAndReleaseReservation = mutation({
   handler: async (ctx, args) => {
     const job = await ctx.db.get(args.jobId);
     if (!job) return;
+    if (job.status === "succeeded" || job.status === "failed" || job.status === "expired") {
+      return;
+    }
 
     const now = Date.now();
     await ctx.db.patch(job._id, {
@@ -271,15 +488,108 @@ export const createJob = action({
       requestId,
     });
 
+    try {
+      const eventKey = requireEnv("INNGEST_EVENT_KEY");
+      const response = await fetch(inngestIngestUrl(eventKey), {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          name: "processing/job.created",
+          data: {
+            jobId,
+            requestId,
+          },
+        }),
+      });
+
+      if (!response.ok) {
+        const body = await response.text();
+        throw new Error(`Failed to enqueue processing job (${response.status}): ${body}`);
+      }
+
+      const result = (await response.json().catch(() => ({}))) as {
+        ids?: string[];
+      };
+
+      logInfo("job_enqueued", {
+        requestId,
+        jobId,
+        userId,
+        inngestEventId: result.ids?.[0] ?? null,
+      });
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : "Failed to enqueue processing job";
+      await ctx.runMutation(anyApi.processing.failAndReleaseReservation, {
+        jobId,
+        error: message,
+      });
+      logError("job_enqueue_failed", {
+        requestId,
+        jobId,
+        userId,
+        error: message,
+      });
+      throw new Error(message);
+    }
+
+    return { jobId };
+  },
+});
+
+export const getJobForDispatch = query({
+  args: {
+    jobId: v.id("processing_jobs"),
+  },
+  handler: async (ctx, args) => {
+    const job = await ctx.db.get(args.jobId);
+    if (!job) return null;
+
+    return {
+      jobId: job._id,
+      userId: job.userId,
+      status: job.status,
+      requestId: job.requestId,
+      sourceUploadKey: job.sourceUploadKey,
+      sourceContentType: job.sourceContentType,
+      originalFilename: job.originalFilename,
+    };
+  },
+});
+
+export const dispatchJobToWorker = action({
+  args: {
+    jobId: v.id("processing_jobs"),
+  },
+  handler: async (ctx, args) => {
+    const job = await ctx.runQuery(anyApi.processing.getJobForDispatch, {
+      jobId: args.jobId,
+    });
+    if (!job) {
+      throw new Error("Job not found");
+    }
+
+    if (
+      job.status === "dispatched" ||
+      job.status === "processing" ||
+      job.status === "succeeded" ||
+      job.status === "failed" ||
+      job.status === "expired"
+    ) {
+      return { status: job.status, skipped: true };
+    }
+
     const workerUrl = requireEnv("PROCESSOR_WORKER_URL");
     const dispatchSecret = requireEnv("PROCESSOR_DISPATCH_SECRET");
     const callbackSecret = requireEnv("WORKER_CALLBACK_SECRET");
     const convexSiteUrl = requireEnv("CONVEX_SITE_URL");
-    const outputKey = buildResultKey(String(userId), String(jobId));
+    const outputKey = buildResultKey(String(job.userId), String(job.jobId));
 
     try {
       const inputUrl = await createSignedDownloadUrl({
-        key: args.uploadKey,
+        key: job.sourceUploadKey,
         expiresInSeconds: 15 * 60,
       });
       const outputUrl = await createSignedUploadUrl({
@@ -289,14 +599,14 @@ export const createJob = action({
       });
 
       const payload = {
-        requestId,
-        jobId,
-        userId,
+        requestId: job.requestId,
+        jobId: job.jobId,
+        userId: job.userId,
         source: {
-          key: args.uploadKey,
+          key: job.sourceUploadKey,
           url: inputUrl,
-          contentType: args.contentType,
-          filename: args.originalFilename,
+          contentType: job.sourceContentType,
+          filename: job.originalFilename,
         },
         output: {
           key: outputKey,
@@ -316,7 +626,7 @@ export const createJob = action({
         headers: {
           "content-type": "application/json",
           "x-processor-signature": signature,
-          "x-request-id": requestId,
+          "x-request-id": job.requestId,
         },
         body: serialized,
       });
@@ -331,33 +641,37 @@ export const createJob = action({
       };
 
       await ctx.runMutation(anyApi.processing.markDispatched, {
-        jobId,
+        jobId: job.jobId,
         workerJobId: result.workerJobId,
       });
 
-      logInfo("job_dispatched", {
-        requestId,
-        jobId,
-        userId,
+      logInfo("job_dispatched_to_worker", {
+        requestId: job.requestId,
+        jobId: job.jobId,
+        userId: job.userId,
         workerJobId: result.workerJobId ?? null,
       });
+
+      return {
+        status: "dispatched",
+        skipped: false,
+        workerJobId: result.workerJobId ?? null,
+      };
     } catch (error) {
       const message =
         error instanceof Error ? error.message : "Failed to dispatch processing job";
-      await ctx.runMutation(anyApi.processing.failAndReleaseReservation, {
-        jobId,
+      await ctx.runMutation(anyApi.processing.markDispatchAttemptFailed, {
+        jobId: job.jobId,
         error: message,
       });
       logError("job_dispatch_failed", {
-        requestId,
-        jobId,
-        userId,
+        requestId: job.requestId,
+        jobId: job.jobId,
+        userId: job.userId,
         error: message,
       });
       throw new Error(message);
     }
-
-    return { jobId };
   },
 });
 
@@ -642,6 +956,30 @@ export const deleteAccessTokens = mutation({
   },
 });
 
+export const listExpiredSystemChecks = query({
+  args: {
+    before: v.number(),
+    limit: v.number(),
+  },
+  handler: async (ctx, args) => {
+    return await ctx.db
+      .query("system_checks")
+      .withIndex("byCreatedAt", (q) => q.lt("createdAt", args.before))
+      .take(args.limit);
+  },
+});
+
+export const deleteSystemChecks = mutation({
+  args: {
+    checkIds: v.array(v.id("system_checks")),
+  },
+  handler: async (ctx, args) => {
+    for (const checkId of args.checkIds) {
+      await ctx.db.delete(checkId);
+    }
+  },
+});
+
 export const purgeExpiredAssets = action({
   args: {},
   handler: async (ctx) => {
@@ -686,9 +1024,21 @@ export const purgeExpiredAssets = action({
       });
     }
 
+    const expiredChecks = await ctx.runQuery(anyApi.processing.listExpiredSystemChecks, {
+      before: now - SYSTEM_CHECK_RETENTION_MS,
+      limit: 500,
+    });
+    const expiredCheckRows = expiredChecks as Array<{ _id: Id<"system_checks"> }>;
+    if (expiredCheckRows.length > 0) {
+      await ctx.runMutation(anyApi.processing.deleteSystemChecks, {
+        checkIds: expiredCheckRows.map((check) => check._id),
+      });
+    }
+
     return {
       purgedJobs: expiredJobRows.length,
       purgedAccessTokens: expiredTokenRows.length,
+      purgedSystemChecks: expiredCheckRows.length,
     };
   },
 });
